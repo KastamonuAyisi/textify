@@ -1,0 +1,16 @@
+[package]
+name = "textify"
+version = "0.1.0"
+edition = "2021"
+description = "Merge, clean and summarize plain text files offline (std-only, no network)."
+license = "MIT"
+readme = "README.md"
+keywords = ["text", "cli", "clean", "merge", "stats"]
+categories = ["command-line-utilities", "text-processing"]
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = true
+strip = true
