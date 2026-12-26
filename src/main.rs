@@ -151,6 +151,10 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
             _ => (arg.as_str(), None),
         };
 
+        if inline.is_some() && !matches!(key, "--output" | "--separator" | "--sep") {
+            return Err(format!("option `{key}` does not take a value"));
+        }
+
         match key {
             "-h" | "--help" => opts.help = true,
             "-V" | "--version" => opts.version = true,
@@ -543,6 +547,52 @@ mod tests {
         assert!(unknown.is_err());
         let missing = parse_args(&["--output".to_string()]);
         assert!(missing.is_err());
+    }
+
+    #[test]
+    fn parse_args_rejects_inline_values_for_boolean_flags() {
+        for flag in [
+            "--force",
+            "--quiet",
+            "--help",
+            "--version",
+            "--stats",
+            "--lines",
+            "--keep-lines",
+            "--single-line",
+            "--one-line",
+            "--keep-blank",
+            "--keep-empty",
+            "--no-collapse",
+            "--no-trim",
+        ] {
+            for value in ["false", "0", ""] {
+                let argument = format!("{flag}={value}");
+                assert!(
+                    parse_args(&[argument.clone(), "in.txt".to_string()]).is_err(),
+                    "unexpectedly accepted {argument}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn parse_args_keeps_bare_flags_and_inline_value_options() {
+        let parsed = opts(&[
+            "--force",
+            "--quiet",
+            "--output=out.txt",
+            "--separator=",
+            "in.txt",
+        ]);
+        assert!(parsed.force && parsed.quiet);
+        assert_eq!(parsed.output.as_deref(), Some("out.txt"));
+        assert_eq!(parsed.separator, "");
+        assert_eq!(parsed.files, vec!["in.txt".to_string()]);
+
+        let alias = opts(&["--sep= | ", "in.txt"]);
+        assert_eq!(alias.separator, " | ");
+        assert!(!alias.force);
     }
 
     #[test]
