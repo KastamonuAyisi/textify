@@ -352,12 +352,26 @@ fn write_out(opts: &Options, text: &str) -> Result<(), String> {
     match &opts.output {
         Some(path) => {
             let target = Path::new(path);
-            if target.exists() && !opts.force {
-                return Err(format!(
-                    "output file `{path}` already exists; pass --force to overwrite"
-                ));
+            if opts.force {
+                return fs::write(target, text)
+                    .map_err(|e| format!("cannot write `{path}`: {e}"));
             }
-            fs::write(target, text).map_err(|e| format!("cannot write `{path}`: {e}"))
+            // Atomically reserve a new directory entry. Unlike exists() followed by
+            // write(), create_new(true) also rejects dangling symlinks and a file
+            // created by another process before this one opens the output.
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(target)
+                .map_err(|e| {
+                    if e.kind() == io::ErrorKind::AlreadyExists {
+                        format!("output file `{path}` already exists; pass --force to overwrite")
+                    } else {
+                        format!("cannot write `{path}`: {e}")
+                    }
+                })?;
+            file.write_all(text.as_bytes())
+                .map_err(|e| format!("cannot write `{path}`: {e}"))
         }
         None => {
             let stdout = io::stdout();
