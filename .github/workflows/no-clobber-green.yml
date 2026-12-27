@@ -1,0 +1,123 @@
+name: Textify no-clobber exact GREEN
+on:
+  push:
+    branches:
+      - test/textify-no-clobber-green-20261227
+permissions:
+  contents: read
+jobs:
+  native:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: a7fe3be1a6c323bf60cf52db23a482fbec060ace
+          persist-credentials: false
+      - name: Verify pinned source and stage exact GREEN postimages
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = a7fe3be1a6c323bf60cf52db23a482fbec060ace
+          test "$(git rev-parse HEAD:src/main.rs)" = 2a3c2586f480b93ea6593b918f34120412020d73
+          test "$(git rev-parse HEAD:Cargo.lock)" = dcc8d31240b511335377d2a94e79bf2f00449c92
+          git diff --exit-code -- src/main.rs Cargo.toml Cargo.lock
+          rustc --version
+          cargo --version
+          python --version
+          python - <<'PY'
+          import hashlib
+          from pathlib import Path
+          import subprocess
+          
+          base = subprocess.check_output(["git", "show", "HEAD:src/main.rs"])
+          def blob(data):
+              return hashlib.sha1(b"blob " + str(len(data)).encode() + b"\x00" + data).hexdigest()
+          assert blob(base) == "2a3c2586f480b93ea6593b918f34120412020d73"
+          old = "            if target.exists() && !opts.force {\n                return Err(format!(\n                    \"output file `{path}` already exists; pass --force to overwrite\"\n                ));\n            }\n            fs::write(target, text).map_err(|e| format!(\"cannot write `{path}`: {e}\"))".encode()
+          new = "            if opts.force {\n                return fs::write(target, text)\n                    .map_err(|e| format!(\"cannot write `{path}`: {e}\"));\n            }\n            // Atomically reserve a new directory entry. Unlike exists() followed by\n            // write(), create_new(true) also rejects dangling symlinks and a file\n            // created by another process before this one opens the output.\n            let mut file = fs::OpenOptions::new()\n                .write(true)\n                .create_new(true)\n                .open(target)\n                .map_err(|e| {\n                    if e.kind() == io::ErrorKind::AlreadyExists {\n                        format!(\"output file `{path}` already exists; pass --force to overwrite\")\n                    } else {\n                        format!(\"cannot write `{path}`: {e}\")\n                    }\n                })?;\n            file.write_all(text.as_bytes())\n                .map_err(|e| format!(\"cannot write `{path}`: {e}\"))".encode()
+          assert base.count(old) == 1
+          post = base.replace(old, new)
+          assert len(post) == 20787
+          assert hashlib.sha256(post).hexdigest() == "586569ce3ccd5cb015dd9aafce627d5b3d05229d89dc5f9f097d4544da67ef06"
+          assert blob(post) == "c5f702f7885e6a0812a284a9358c33110634384d"
+          assert post.count(b"if inline.is_some()") == 1
+          Path("src/main.rs").write_bytes(post)
+          test = "//! Real CLI regression tests for no-clobber output. All entries are temporary.\nuse std::fs;\nuse std::path::{Path, PathBuf};\nuse std::process::{Command, Output};\nuse std::sync::atomic::{AtomicU64, Ordering};\nuse std::sync::Barrier;\nuse std::time::{SystemTime, UNIX_EPOCH};\n\nstruct TempDir(PathBuf);\nimpl TempDir {\n    fn new() -> Self {\n        static NEXT: AtomicU64 = AtomicU64::new(0);\n        let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();\n        let path = std::env::temp_dir().join(format!(\n            \"textify-no-clobber-{}-{stamp}-{}\",\n            std::process::id(),\n            NEXT.fetch_add(1, Ordering::Relaxed)\n        ));\n        fs::create_dir(&path).unwrap();\n        Self(path)\n    }\n\n    fn file(&self, name: &str) -> PathBuf {\n        self.0.join(name)\n    }\n}\n\nimpl Drop for TempDir {\n    fn drop(&mut self) {\n        let _ = fs::remove_dir_all(&self.0);\n    }\n}\n\nfn run(input: &Path, output: &Path, force: bool) -> Output {\n    let mut cmd = Command::new(env!(\"CARGO_BIN_EXE_textify\"));\n    cmd.arg(\"--quiet\").arg(\"--output\").arg(output);\n    if force {\n        cmd.arg(\"--force\");\n    }\n    cmd.arg(input).output().unwrap()\n}\n\nfn assert_no_clobber(result: Output) {\n    assert_eq!(result.status.code(), Some(1), \"{result:?}\");\n    assert!(\n        String::from_utf8_lossy(&result.stderr).contains(\"already exists\"),\n        \"{result:?}\"\n    );\n}\n\n#[test]\nfn existing_output_is_preserved_and_explicit_force_still_works() {\n    let dir = TempDir::new();\n    let input = dir.file(\"input.txt\");\n    let output = dir.file(\"output.txt\");\n    fs::write(&input, b\" new   content \").unwrap();\n    assert!(run(&input, &output, false).status.success());\n    assert_eq!(fs::read(&output).unwrap(), b\"new content\\n\");\n\n    fs::write(&output, b\"sentinel\").unwrap();\n    assert_no_clobber(run(&input, &output, false));\n    assert_eq!(fs::read(&output).unwrap(), b\"sentinel\");\n\n    assert!(run(&input, &output, true).status.success());\n    assert_eq!(fs::read(&output).unwrap(), b\"new content\\n\");\n    assert_eq!(fs::read(&input).unwrap(), b\" new   content \");\n}\n\n#[cfg(unix)]\n#[test]\nfn dangling_output_symlink_does_not_create_its_target() {\n    let dir = TempDir::new();\n    let input = dir.file(\"input.txt\");\n    let target = dir.file(\"absent-target.txt\");\n    let link = dir.file(\"output.txt\");\n    fs::write(&input, b\"new\").unwrap();\n    std::os::unix::fs::symlink(&target, &link).unwrap();\n    let result = run(&input, &link, false);\n    assert!(!target.exists(), \"the absent target was created: {result:?}\");\n    assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());\n    assert_eq!(fs::read_link(&link).unwrap(), target);\n    assert_no_clobber(result);\n}\n\n#[cfg(unix)]\n#[test]\nfn existing_output_symlink_does_not_modify_its_target() {\n    let dir = TempDir::new();\n    let input = dir.file(\"input.txt\");\n    let target = dir.file(\"target.txt\");\n    let link = dir.file(\"output.txt\");\n    fs::write(&input, b\"new\").unwrap();\n    fs::write(&target, b\"sentinel\").unwrap();\n    std::os::unix::fs::symlink(&target, &link).unwrap();\n    assert_no_clobber(run(&input, &link, false));\n    assert_eq!(fs::read(&target).unwrap(), b\"sentinel\");\n    assert_eq!(fs::read_link(&link).unwrap(), target);\n}\n\n#[test]\nfn competing_no_force_writers_preserve_the_winners_output() {\n    let dir = TempDir::new();\n    let left = dir.file(\"left.txt\");\n    let right = dir.file(\"right.txt\");\n    fs::write(&left, b\"left\").unwrap();\n    fs::write(&right, b\"right\").unwrap();\n\n    for round in 0..8 {\n        let output = dir.file(&format!(\"race-{round}.txt\"));\n        let barrier = Barrier::new(2);\n        let (a, b) = std::thread::scope(|s| {\n            let a = s.spawn(|| {\n                barrier.wait();\n                run(&left, &output, false)\n            });\n            let b = s.spawn(|| {\n                barrier.wait();\n                run(&right, &output, false)\n            });\n            (a.join().unwrap(), b.join().unwrap())\n        });\n\n        assert_ne!(a.status.success(), b.status.success(), \"{a:?} {b:?}\");\n        let (expected, refusal) = if a.status.success() {\n            (&b\"left\\n\"[..], b)\n        } else {\n            (&b\"right\\n\"[..], a)\n        };\n        assert_no_clobber(refusal);\n        assert_eq!(fs::read(&output).unwrap(), expected);\n    }\n    assert_eq!(fs::read(&left).unwrap(), b\"left\");\n    assert_eq!(fs::read(&right).unwrap(), b\"right\");\n}\n".encode()
+          assert len(test) == 4431
+          assert hashlib.sha256(test).hexdigest() == "6a08f74f637d8f48b6fc95f3128fcbca694f24fda5c279a87f89cb0de9ec39d5"
+          assert blob(test) == "8de1c91c428e9946f0c63c70afbd897844fae9b4"
+          path = Path("tests/no_force_output.rs")
+          assert not path.exists()
+          path.parent.mkdir(exist_ok=True)
+          with path.open("xb") as f:
+              f.write(test)
+          assert Path("src/main.rs").read_bytes() == post
+          assert path.read_bytes() == test
+          print("Exact GREEN source/test staged; no other source changes")
+          PY
+          test "$(git hash-object --no-filters src/main.rs)" = c5f702f7885e6a0812a284a9358c33110634384d
+          test "$(git hash-object --no-filters tests/no_force_output.rs)" = 8de1c91c428e9946f0c63c70afbd897844fae9b4
+          test "$(git diff --name-only)" = src/main.rs
+          test "$(git ls-files --others --exclude-standard tests/no_force_output.rs)" = tests/no_force_output.rs
+      - name: Run all native tests and require per-platform counts
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --offline --all-targets | tee "$RUNNER_TEMP/textify-green.log"
+          grep -F 'test result: ok. 16 passed; 0 failed;' "$RUNNER_TEMP/textify-green.log"
+          grep -F 'test existing_output_is_preserved_and_explicit_force_still_works ... ok' "$RUNNER_TEMP/textify-green.log"
+          grep -F 'test competing_no_force_writers_preserve_the_winners_output ... ok' "$RUNNER_TEMP/textify-green.log"
+          if [ "$RUNNER_OS" = Linux ]; then
+            grep -F 'test dangling_output_symlink_does_not_create_its_target ... ok' "$RUNNER_TEMP/textify-green.log"
+            grep -F 'test existing_output_symlink_does_not_modify_its_target ... ok' "$RUNNER_TEMP/textify-green.log"
+            grep -F 'test result: ok. 4 passed; 0 failed;' "$RUNNER_TEMP/textify-green.log"
+          elif [ "$RUNNER_OS" = Windows ]; then
+            grep -F 'test result: ok. 2 passed; 0 failed;' "$RUNNER_TEMP/textify-green.log"
+          else
+            exit 1
+          fi
+          cargo build --locked --offline --bin textify
+          git diff --exit-code -- Cargo.toml Cargo.lock
+      - name: Preserve parser CLI sentinel and exact postimages
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import os
+          from pathlib import Path
+          import subprocess
+          import tempfile
+
+          exe = Path("target/debug/textify" + (".exe" if os.name == "nt" else "")).resolve()
+          with tempfile.TemporaryDirectory(prefix="textify-no-clobber-ci-") as td:
+              inp = Path(td) / "input.txt"
+              out = Path(td) / "output.txt"
+              inp.write_bytes(b" new   content ")
+              out.write_bytes(b"sentinel")
+              def invoke(*flags):
+                  return subprocess.run([str(exe), "--quiet", "--output", str(out), *flags, str(inp)],
+                                        capture_output=True, check=False)
+              for flag in ("--force=false", "--force=0", "--force="):
+                  result = invoke(flag)
+                  assert result.returncode == 2, (flag, result)
+                  assert b"does not take a value" in result.stderr, (flag, result)
+                  assert out.read_bytes() == b"sentinel", flag
+              result = invoke()
+              assert result.returncode == 1, result
+              assert b"already exists" in result.stderr, result
+              assert out.read_bytes() == b"sentinel"
+              result = invoke("--force")
+              assert result.returncode == 0, result
+              assert out.read_bytes() == b"new content\n"
+              assert inp.read_bytes() == b" new   content "
+          print("CLI sentinel: 5/5 passed; input unchanged")
+          PY
+          test "$(git hash-object --no-filters src/main.rs)" = c5f702f7885e6a0812a284a9358c33110634384d
+          test "$(git hash-object --no-filters tests/no_force_output.rs)" = 8de1c91c428e9946f0c63c70afbd897844fae9b4
+          git diff --exit-code -- Cargo.toml Cargo.lock
+          echo 'Exact native GREEN checks completed'
