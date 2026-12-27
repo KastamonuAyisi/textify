@@ -1,0 +1,69 @@
+name: Textify exact parser platform checks
+on:
+  push:
+    branches:
+      - test/textify-parser-platforms-20261227
+permissions:
+  contents: read
+jobs:
+  parser:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: a7fe3be1a6c323bf60cf52db23a482fbec060ace
+          persist-credentials: false
+      - name: Verify exact source and run offline crate tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = a7fe3be1a6c323bf60cf52db23a482fbec060ace
+          test "$(git rev-parse HEAD:src/main.rs)" = 2a3c2586f480b93ea6593b918f34120412020d73
+          test "$(git rev-parse HEAD:Cargo.lock)" = dcc8d31240b511335377d2a94e79bf2f00449c92
+          git diff --exit-code -- src/main.rs Cargo.toml Cargo.lock
+          rustc --version
+          cargo --version
+          cargo test --locked --offline --all-targets
+          cargo build --locked --offline --bin textify
+          git diff --exit-code -- Cargo.lock
+      - name: Check actual CLI output protection
+        shell: bash
+        run: |
+          set -euo pipefail
+          python --version
+          python - <<'PY'
+          import os
+          from pathlib import Path
+          import subprocess
+          import tempfile
+
+          exe = Path("target/debug/textify" + (".exe" if os.name == "nt" else "")).resolve()
+          with tempfile.TemporaryDirectory(prefix="textify-parser-ci-") as td:
+              inp = Path(td) / "input.txt"
+              out = Path(td) / "output.txt"
+              inp.write_bytes(b" new   content ")
+              out.write_bytes(b"sentinel")
+              def invoke(*flags):
+                  return subprocess.run([str(exe), "--quiet", "--output", str(out), *flags, str(inp)],
+                                        capture_output=True, check=False)
+              for flag in ("--force=false", "--force=0", "--force="):
+                  result = invoke(flag)
+                  assert result.returncode == 2, (flag, result)
+                  assert b"does not take a value" in result.stderr, (flag, result)
+                  assert out.read_bytes() == b"sentinel", flag
+              result = invoke()
+              assert result.returncode == 1, result
+              assert b"already exists" in result.stderr, result
+              assert out.read_bytes() == b"sentinel"
+              result = invoke("--force")
+              assert result.returncode == 0, result
+              assert out.read_bytes() == b"new content\n"
+              assert inp.read_bytes() == b" new   content "
+          print("CLI sentinel: 5/5 passed; input unchanged")
+          PY
+          git diff --exit-code -- Cargo.lock
